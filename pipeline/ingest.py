@@ -646,18 +646,23 @@ def rebuild_aggregates(data_dir: Path) -> None:
 
     game_files = sorted(games_dir.glob("*.json"))
 
-    # Pass 1: Compute empirical mean and standard deviation of stringer (gx, gy) per Double-A venue
+    # Load all game documents once into memory to avoid reading 12,500+ JSON files twice
+    loaded_games: list[dict[str, Any]] = []
     venue_xy: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for g_file in game_files:
-        g = json.loads(g_file.read_text(encoding="utf-8"))
-        if g.get("level") != "AA":
+        try:
+            g = json.loads(g_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            log.warning("Skipping malformed game file %s: %s", g_file, exc)
             continue
-        v_key = str(g.get("venue_id") or g.get("venue") or "default")
-        for p in g.get("pitches") or []:
-            gx = p.get("gx")
-            gy = p.get("gy")
-            if gx is not None and gy is not None:
-                venue_xy[v_key].append((float(gx), float(gy)))
+        loaded_games.append(g)
+        if g.get("level") == "AA":
+            v_key = str(g.get("venue_id") or g.get("venue") or "default")
+            for p in g.get("pitches") or []:
+                gx = p.get("gx")
+                gy = p.get("gy")
+                if gx is not None and gy is not None:
+                    venue_xy[v_key].append((float(gx), float(gy)))
 
     venue_stats: dict[str, tuple[float, float, float, float]] = {}
     for v_key, pts in venue_xy.items():
@@ -677,8 +682,7 @@ def rebuild_aggregates(data_dir: Path) -> None:
     totals_by_year: dict[str, dict[str, int]] = {"ALL": {"games": 0, "pitches": 0}}
     years_found: set[str] = set()
 
-    for g_file in game_files:
-        g = json.loads(g_file.read_text(encoding="utf-8"))
+    for g in loaded_games:
         uid = str(g.get("umpire_id", "unknown"))
         if uid == "unknown":
             continue
@@ -724,7 +728,7 @@ def rebuild_aggregates(data_dir: Path) -> None:
                 if uid in lvl_map:
                     level_splits[lvl_key] = _summarize_bucket(
                         lvl_map[uid],
-                        include_heatmap=(lvl_key == "AA" and bucket_key == "ALL"),
+                        include_heatmap=(lvl_key == "AA"),
                     )
             summary["level_splits"] = level_splits
             lb.append(summary)

@@ -2,6 +2,8 @@ const state = {
   manifest: null,
   avatarIndex: {},
   playerCache: {},
+  playerInFlight: {},
+  jsonCache: {},
   leaderboardByYear: {},
   leaderboard: [],
   selectedYear: "2026",
@@ -12,6 +14,15 @@ const state = {
   activeGame: null,
   pitchFilter: "ALL", // ALL | MISSED | CHAL
 };
+
+function esc(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 const AA_NO_HAWKEYE_TIP = "Hawk-Eye optical tracking is not installed at Double-A ballparks.";
 const els = {
@@ -217,27 +228,41 @@ function bindTooltipTargets(root = document) {
   });
 }
 
-async function hydratePlayerHeadshots(rootEl) {
-  const imgs = rootEl.querySelectorAll("img.player-avatar[data-player-img]");
-  imgs.forEach(async (img) => {
-    const name = img.dataset.playerImg;
-    if (!name) return;
-    if (state.playerCache[name]) {
-      img.src = state.playerCache[name].headshot;
-      return;
-    }
+async function lookupMlbPlayer(name) {
+  if (!name) return null;
+  if (state.playerCache[name]) return state.playerCache[name];
+  if (state.playerInFlight[name]) return state.playerInFlight[name];
+
+  state.playerInFlight[name] = (async () => {
     try {
-      const res = await fetch(`https://statsapi.mlb.com/api/v1/people/search?names=${encodeURIComponent(name)}`);
-      if (!res.ok) return;
+      const res = await fetch(`https://statsapi.mlb.com/api/v1/people/search?names=${encodeURIComponent(name)}&hydrate=currentTeam`);
+      if (!res.ok) return null;
       const data = await res.json();
       const person = (data.people || [])[0];
       if (person?.id) {
         const url = `https://img.mlbstatic.com/mlb-photos/image/upload/d_people:generic:headshot:67:current.png/w_120,q_auto:best/v1/people/${person.id}/headshot/67/current`;
-        state.playerCache[name] = { id: person.id, headshot: url, person };
-        img.src = url;
+        const entry = { id: person.id, headshot: url, person };
+        state.playerCache[name] = entry;
+        return entry;
       }
     } catch {
-      // Keep initials avatar if lookup fails
+      // Keep fallback initials avatar if offline or lookup fails
+    } finally {
+      delete state.playerInFlight[name];
+    }
+    return null;
+  })();
+
+  return state.playerInFlight[name];
+}
+
+async function hydratePlayerHeadshots(rootEl) {
+  const imgs = rootEl.querySelectorAll("img.player-avatar[data-player-img]");
+  imgs.forEach(async (img) => {
+    const name = img.dataset.playerImg;
+    const entry = await lookupMlbPlayer(name);
+    if (entry?.headshot) {
+      img.src = entry.headshot;
     }
   });
 }
@@ -245,24 +270,18 @@ async function hydratePlayerHeadshots(rootEl) {
 async function openPlayerModal(playerName) {
   if (!playerName || !els.playerModal) return;
   els.playerModal.classList.remove("hidden");
-  els.playerModalCard.innerHTML = `<div class="empty-state">Looking up ${playerName} in MLB StatsAPI…</div>`;
+  els.playerModalCard.innerHTML = `<div class="empty-state">Looking up ${esc(playerName)} in MLB StatsAPI…</div>`;
 
   const g = state.activeGame;
+  const isAaGame = g && (g.level === "AA" || g.tol_acc_pct === null || g.tol_acc_pct === undefined);
   const gamePitches = g ? g.pitches.filter((p) => p.bat === playerName || p.pit === playerName) : [];
   const asBatter = g ? g.pitches.filter((p) => p.bat === playerName) : [];
-  const missedAgainst = asBatter.filter((p) => !p.ok);
+  const missedAgainst = isAaGame ? [] : asBatter.filter((p) => p.ok === false);
+  const calledStrikesAgainst = asBatter.filter((p) => p.init === "strike");
   const absOverturns = asBatter.filter((p) => p.ovt);
 
-  let person = null;
-  try {
-    const res = await fetch(`https://statsapi.mlb.com/api/v1/people/search?names=${encodeURIComponent(playerName)}&hydrate=currentTeam`);
-    if (res.ok) {
-      const data = await res.json();
-      person = (data.people || [])[0] || null;
-    }
-  } catch {
-    person = null;
-  }
+  const cached = await lookupMlbPlayer(playerName);
+  const person = cached?.person || null;
 
   const pid = person?.id;
   const headshot = pid
@@ -282,10 +301,10 @@ async function openPlayerModal(playerName) {
   els.playerModalCard.innerHTML = `
     <div class="modal-top">
       <div class="modal-id-row">
-        <img src="${headshot}" alt="${playerName}" class="modal-avatar" />
+        <img src="${headshot}" alt="${esc(playerName)}" class="modal-avatar" />
         <div>
-          <h2 style="font-size:1.35rem">${person?.fullName || playerName}</h2>
-          <div class="sc-sub">${pos} · ${teamName} ${batsThrows ? "· " + batsThrows : ""} ${ageHeight ? "· " + ageHeight : ""}</div>
+          <h2 style="font-size:1.35rem">${esc(person?.fullName || playerName)}</h2>
+          <div class="sc-sub">${esc(pos)} · ${esc(teamName)} ${batsThrows ? "· " + esc(batsThrows) : ""} ${ageHeight ? "· " + esc(ageHeight) : ""}</div>
           <div class="ext-links">
             <a href="${mlbUrl}" target="_blank" rel="noopener">⚾ MLB.com Profile ↗</a>
             <a href="${milbUrl}" target="_blank" rel="noopener">🏟️ MiLB.com Profile ↗</a>
@@ -304,31 +323,31 @@ async function openPlayerModal(playerName) {
           <div class="sc-kpi-val">${asBatter.length || gamePitches.length}</div>
         </div>
         <div class="sc-kpi-box">
-          <div class="sc-kpi-label"><span>Missed Calls Against</span><span>😠</span></div>
-          <div class="sc-kpi-val" style="color:#dc2626">${missedAgainst.length}</div>
+          <div class="sc-kpi-label"><span>${isAaGame ? "Called Strikes" : "Missed Calls Against"}</span><span>${isAaGame ? "🎯" : "😠"}</span></div>
+          <div class="sc-kpi-val" style="color:${isAaGame ? "#1d4ed8" : "#dc2626"}">${isAaGame ? calledStrikesAgainst.length : missedAgainst.length}</div>
         </div>
         <div class="sc-kpi-box">
-          <div class="sc-kpi-label"><span>ABS Overturns</span><span>↺</span></div>
-          <div class="sc-kpi-val" style="color:#7c3aed">${absOverturns.length}</div>
+          <div class="sc-kpi-label"><span>${isAaGame ? "Hawk-Eye / ABS" : "ABS Overturns"}</span><span>↺</span></div>
+          <div class="sc-kpi-val" style="color:#7c3aed">${isAaGame ? naDashHtml() : absOverturns.length}</div>
         </div>
       </div>
 
-      <h3 style="font-size:0.8rem;text-transform:uppercase;color:var(--muted);margin-bottom:8px">Taken Pitches in ${g.away} @ ${g.home} (${g.date})</h3>
+      <h3 style="font-size:0.8rem;text-transform:uppercase;color:var(--muted);margin-bottom:8px">Taken Pitches in ${esc(g.away)} @ ${esc(g.home)} (${esc(g.date)})</h3>
       <div class="table-wrap" style="max-height:300px;overflow-y:auto">
         <table class="data-table">
           <thead>
-            <tr><th>Inn</th><th>Cnt</th><th>Matchup</th><th>Initial</th><th>Hawk-Eye</th><th>Margin</th><th>ABS</th></tr>
+            <tr><th>Inn</th><th>Cnt</th><th>Matchup</th><th>Initial</th><th>${isAaGame ? "Stringer (x, y)" : "Hawk-Eye"}</th><th>${isAaGame ? "Norm (nx, ny)" : "Margin"}</th><th>ABS</th></tr>
           </thead>
           <tbody>
             ${gamePitches.map((p) => `
               <tr>
-                <td>${p.inn}</td>
-                <td>${p.cnt}</td>
-                <td>${p.bat} vs. ${p.pit}</td>
-                <td><strong style="color:${p.ok ? "#15803d" : "#dc2626"}">${p.init.toUpperCase()}</strong></td>
-                <td>${p.true.toUpperCase()}</td>
-                <td>${p.margin_in}"</td>
-                <td>${p.ovt ? "<strong style='color:#7c3aed'>↺ Overturned</strong>" : (p.chal ? "Upheld" : "—")}</td>
+                <td>${esc(p.inn)}</td>
+                <td>${esc(p.cnt)}</td>
+                <td>${esc(p.bat)} vs. ${esc(p.pit)}</td>
+                <td><strong style="color:${p.ok === false ? "#dc2626" : (p.init === "strike" && isAaGame ? "#1d4ed8" : "#15803d")}">${esc((p.init || "").toUpperCase())}</strong></td>
+                <td>${isAaGame ? (p.gx != null ? `(${p.gx}, ${p.gy})` : "—") : esc((p.true || "").toUpperCase())}</td>
+                <td>${isAaGame ? (p.nx != null ? `(${p.nx}, ${p.ny})` : "—") : `${p.margin_in}"`}</td>
+                <td>${isAaGame ? naDashHtml() : (p.ovt ? "<strong style='color:#7c3aed'>↺ Overturned</strong>" : (p.chal ? "Upheld" : "—"))}</td>
               </tr>
             `).join("")}
           </tbody>
@@ -526,9 +545,12 @@ async function openUmpireModal(umpId, initialLevel = null) {
 }
 
 async function getJSON(path) {
-  const res = await fetch(path, { cache: "no-store" });
+  if (state.jsonCache[path]) return state.jsonCache[path];
+  const res = await fetch(path, { cache: "no-cache" });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${path}`);
-  return res.json();
+  const data = await res.json();
+  state.jsonCache[path] = data;
+  return data;
 }
 
 function activateView(target, updateHash = true) {
@@ -626,6 +648,15 @@ function setupTabs() {
       if (e.target === els.playerModal) els.playerModal.classList.add("hidden");
     });
   }
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (els.playerModal && !els.playerModal.classList.contains("hidden")) {
+        els.playerModal.classList.add("hidden");
+      } else if (els.umpModal && !els.umpModal.classList.contains("hidden")) {
+        els.umpModal.classList.add("hidden");
+      }
+    }
+  });
   bindTooltipTargets(document);
 
   const toggleLevelsBtn = document.getElementById("toggleLevelsCol");
